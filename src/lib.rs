@@ -1,26 +1,22 @@
 //! # hodge-consensus
 //!
-//! Hodge decomposition for agent disagreement resolution.
-//!
-//! When multiple agents assign scores or rankings to items, their pairwise disagreements
-//! form a flow on a comparison graph. Hodge theory decomposes this flow into three
-//! orthogonal components:
-//!
-//! - **Gradient flow** (`d₀(f)`): resolvable by adjusting node potentials — consensus is reachable.
-//! - **Curl flow** (`δ₁(ω)`): cyclic disagreement around triangles — locally inconsistent.
-//! - **Harmonic flow** (`h`): irreconcilable global disagreement — fundamental divergence.
-//!
-//! This lets you predict which disputes will naturally resolve and which represent
-//! fundamental disagreements.
-//!
-//! ## Quick Start
+//! Splits pairwise comparisons on a weighted graph into three orthogonal flows
+//! (HodgeRank): the **gradient** part that one score per node explains, the
+//! **curl** that goes round triangles, and the **harmonic** rest that goes round
+//! longer loops. It describes the comparisons; it does not predict whether
+//! people will come to agree.
 //!
 //! ```rust
-//! use hodge_consensus::{WeightedGraph, EdgeFlow, ConsensusPredictor, RankAggregation};
+//! use hodge_consensus::{EdgeFlow, HodgeDecomposition, WeightedGraph};
 //!
-//! // Build a complete graph on 4 items
-//! let graph = WeightedGraph::new(4);
-//! // ... add edges and comparisons, then decompose
+//! let mut graph = WeightedGraph::new(3);
+//! graph.add_edge(0, 1, 1.0)?;
+//! graph.add_edge(1, 2, 1.0)?;
+//! graph.add_edge(0, 2, 1.0)?;
+//! let flow = EdgeFlow::new(graph, vec![1.0, 1.0, 2.0])?;
+//! let parts = HodgeDecomposition::decompose(&flow)?;
+//! assert!(parts.curl_flow.iter().all(|c| c.abs() < 1e-9));
+//! # Ok::<(), hodge_consensus::HodgeError>(())
 //! ```
 
 pub mod consensus;
