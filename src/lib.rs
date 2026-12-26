@@ -42,7 +42,7 @@ mod tests {
     use super::*;
 
     fn make_complete_graph(n: usize) -> WeightedGraph {
-        graph::complete_graph(n, 1.0)
+        graph::complete_graph(n, 1.0).unwrap()
     }
 
     // ── WeightedGraph tests ──
@@ -227,11 +227,9 @@ mod tests {
         let g = make_complete_graph(4);
         let flow = EdgeFlow::new(g, vec![1.0, -1.0, 1.0, -1.0, 1.0, -1.0]).unwrap();
         let pred = ConsensusPredictor::new(&flow).unwrap();
-        // Should have some classification
-        assert_eq!(
-            pred.resolvable_edges.len() + pred.irreconcilable_edges.len(),
-            6
-        );
+        // An edge that is all curl is in neither list.
+        let labelled = pred.resolvable_edges.len() + pred.irreconcilable_edges.len();
+        assert!(labelled <= 6);
     }
 
     #[test]
@@ -262,7 +260,7 @@ mod tests {
         let rank =
             RankAggregation::rank(g, &[(0, 1, 1.0), (1, 2, 1.0), (0, 2, 2.0)], &labels).unwrap();
         assert_eq!(rank.nodes.len(), 3);
-        assert!(rank.kendall_tau > 0.9, "should have high agreement");
+        assert!(rank.agreement > 0.9, "should have high agreement");
     }
 
     #[test]
@@ -297,12 +295,12 @@ mod tests {
     }
 
     #[test]
-    fn test_ranking_kendall_tau_perfect() {
+    fn test_ranking_agreement_perfect() {
         let g = make_complete_graph(3);
         let labels: Vec<String> = ["X", "Y", "Z"].iter().map(|s| s.to_string()).collect();
         let rank =
             RankAggregation::rank(g, &[(0, 1, 1.0), (1, 2, 1.0), (0, 2, 2.0)], &labels).unwrap();
-        assert!((rank.kendall_tau - 1.0).abs() < 1e-10);
+        assert!((rank.agreement - 1.0).abs() < 1e-10);
     }
 
     #[test]

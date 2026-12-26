@@ -1,25 +1,26 @@
-use crate::decomposition::HodgeDecomposition;
+use crate::decomposition::{max_abs, pieces, HodgeDecomposition};
 use crate::error::HodgeError;
 use crate::flow::EdgeFlow;
 use crate::graph::WeightedGraph;
 use serde::{Deserialize, Serialize};
 
-/// Optimal ranking from pairwise comparisons via Hodge gradient projection.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RankAggregation {
-    /// Node labels.
     pub nodes: Vec<String>,
-    /// Optimal score for each node (higher = better rank).
+    /// From 0 (last) to 1 (first). All 0.5 when nothing separates the nodes.
     pub scores: Vec<f64>,
-    /// Kendall tau–like agreement metric (1.0 = perfect).
-    pub kendall_tau: f64,
+    /// The share of the given comparisons whose sign matches the difference of
+    /// the two scores. A comparison of 0 matches equal scores. This is not
+    /// Kendall's tau.
+    pub agreement: f64,
 }
 
 impl RankAggregation {
-    /// Compute consensus ranking from pairwise comparison data.
+    /// Ranks the nodes from comparisons `(i, j, s)`: "`j` beats `i` by `s`".
     ///
-    /// `comparisons` are (i, j, score) meaning node j is preferred over node i by `score`.
-    /// `labels` provides human-readable names for each node.
+    /// Only edges that were compared take part, each with its weight and the
+    /// mean of its comparisons. It is an error if those edges do not connect
+    /// all the nodes, because unconnected scores cannot be compared.
     pub fn rank(
         graph: WeightedGraph,
         comparisons: &[(usize, usize, f64)],
@@ -31,85 +32,73 @@ impl RankAggregation {
                 node_count: graph.n,
             });
         }
+        let all = EdgeFlow::from_comparisons(graph, comparisons)?;
+        let mut compared = WeightedGraph::new(all.graph.n);
+        let mut values = Vec::new();
+        for (&(i, j, w), &value) in all.graph.edges.iter().zip(&all.values) {
+            let seen = comparisons
+                .iter()
+                .any(|&(a, b, _)| (a, b) == (i, j) || (b, a) == (i, j));
+            if seen {
+                compared.add_edge(i, j, w)?;
+                values.push(value);
+            }
+        }
+        let n = compared.n;
+        let edges: Vec<_> = compared.edges.iter().map(|&(i, j, _)| (i, j)).collect();
+        if n == 0 || pieces(n, &edges).iter().any(|&p| p != 0) {
+            return Err(HodgeError::Underdetermined);
+        }
+        let decomp = HodgeDecomposition::decompose(&EdgeFlow::new(compared, values)?)?;
+        let p = &decomp.potentials;
 
-        let flow = EdgeFlow::from_comparisons(graph, comparisons)?;
-        let decomp = HodgeDecomposition::decompose(&flow)?;
-
-        // Node potentials from gradient solve give us the ranking scores
-        let b = flow.graph.incidence_matrix();
-        let n = flow.graph.n;
-        let _m = flow.graph.edges.len();
-
-        // Reconstruct potentials from gradient flow: solve BᵀB f = Bᵀ gradient_flow
-        let lap = flow.graph.laplacian();
-        let bt_grad: Vec<f64> = (0..n)
-            .map(|j| {
-                b.iter()
-                    .zip(decomp.gradient_flow.iter())
-                    .map(|(row, &g)| row[j] * g)
-                    .sum()
-            })
-            .collect();
-
-        // Solve for potentials
-        let scores = crate::decomposition::solve_linear(&lap, &bt_grad, 1e-10);
-
-        // Normalize scores to [0, 1] range
-        let min_s = scores.iter().cloned().fold(f64::INFINITY, f64::min);
-        let max_s = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let range = max_s - min_s;
-        let scores: Vec<f64> = if range > 1e-15 {
-            scores.iter().map(|s| (s - min_s) / range).collect()
+        let min = p.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = p.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        // Differences this small are solver noise.
+        let noise = 1e-9 * comparisons.iter().fold(0.0, |a: f64, c| a.max(c.2.abs()));
+        let scores: Vec<f64> = if max - min > noise {
+            p.iter().map(|s| (s - min) / (max - min)).collect()
         } else {
             vec![0.5; n]
         };
 
-        // Compute Kendall tau: fraction of concordant pairs
-        let mut concordant = 0usize;
-        let mut total = 0usize;
-        for &(i, j, s) in comparisons {
-            let (a, b_idx) = if i <= j { (i, j) } else { (j, i) };
-            let diff = scores[b_idx] - scores[a];
-            let agree = if i <= j {
-                diff * s >= 0.0
-            } else {
-                -diff * s >= 0.0
-            };
-            if agree {
-                concordant += 1;
-            }
-            total += 1;
-        }
-
-        let kendall_tau = if total > 0 {
-            concordant as f64 / total as f64
+        let matching = comparisons
+            .iter()
+            .filter(|&&(i, j, s)| {
+                let diff = p[j] - p[i];
+                let sign = if diff.abs() <= noise {
+                    0.0
+                } else {
+                    diff.signum()
+                };
+                sign == if s == 0.0 { 0.0 } else { s.signum() }
+            })
+            .count();
+        let agreement = if comparisons.is_empty() {
+            1.0 // one node: nothing can disagree
         } else {
-            1.0
+            matching as f64 / comparisons.len() as f64
         };
+        debug_assert!(max_abs(&scores) <= 1.0);
 
         Ok(Self {
             nodes: labels.to_vec(),
             scores,
-            kendall_tau,
+            agreement,
         })
     }
 
-    /// Return node indices sorted by score (descending = best first).
+    /// Node indices, best first. Equal scores keep their order.
     pub fn sorted_indices(&self) -> Vec<usize> {
         let mut idx: Vec<usize> = (0..self.scores.len()).collect();
-        idx.sort_by(|&a, &b| {
-            self.scores[b]
-                .partial_cmp(&self.scores[a])
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        idx.sort_by(|&a, &b| self.scores[b].total_cmp(&self.scores[a]));
         idx
     }
 
-    /// Return node labels sorted by score (descending).
     pub fn ranking(&self) -> Vec<&str> {
         self.sorted_indices()
             .iter()
-            .map(|&i| self.nodes[i].as_str())
+            .filter_map(|&i| self.nodes.get(i).map(String::as_str))
             .collect()
     }
 }

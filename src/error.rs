@@ -25,6 +25,22 @@ pub enum HodgeError {
     },
     Underdetermined,
     SingularMatrix,
+    SelfLoop {
+        node: usize,
+    },
+    /// A weight must be positive and finite.
+    InvalidWeight,
+    /// A value was NaN or infinite, or a result would have been.
+    NotFinite,
+    /// An edge is listed twice or as `(larger, smaller)`.
+    BadEdgeList,
+    NoSuchEdge {
+        i: usize,
+        j: usize,
+    },
+    TooLarge,
+    /// The solver did not reach the required accuracy, so there is no answer.
+    NotConverged,
 }
 
 impl fmt::Display for HodgeError {
@@ -66,6 +82,13 @@ impl fmt::Display for HodgeError {
                     "underdetermined system: not enough comparisons to rank nodes"
                 )
             }
+            Self::SelfLoop { node } => write!(f, "edge from node {node} to itself"),
+            Self::InvalidWeight => write!(f, "edge weights must be positive and finite"),
+            Self::NotFinite => write!(f, "a value is not a finite number"),
+            Self::BadEdgeList => write!(f, "edges must be unique and written smaller node first"),
+            Self::NoSuchEdge { i, j } => write!(f, "there is no edge between {i} and {j}"),
+            Self::TooLarge => write!(f, "graph is too large"),
+            Self::NotConverged => write!(f, "the solver did not converge"),
             Self::SingularMatrix => write!(f, "singular matrix in least-squares solve"),
         }
     }

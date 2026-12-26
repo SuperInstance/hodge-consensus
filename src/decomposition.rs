@@ -2,206 +2,216 @@ use crate::error::HodgeError;
 use crate::flow::EdgeFlow;
 use serde::{Deserialize, Serialize};
 
-/// Result of Hodge decomposition: flow = gradient + curl + harmonic.
+/// The split of a flow into three parts that are orthogonal in the weighted
+/// inner product `<x, y> = sum of w * x * y` over the edges (HodgeRank,
+/// Jiang, Lim, Yao and Ye, 2011). On an edge `(i, j)` with `i < j`:
+///
+/// * `gradient_flow` is `p[j] - p[i]` for one potential `p` per node,
+/// * `curl_flow` is what circulates around triangles,
+/// * `harmonic_flow` is the rest: it circulates around longer loops.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HodgeDecomposition {
-    /// Gradient component: resolvable by adjusting node potentials.
     pub gradient_flow: Vec<f64>,
-    /// Curl component: cyclic disagreement around triangles.
     pub curl_flow: Vec<f64>,
-    /// Harmonic component: irreconcilable global disagreement.
     pub harmonic_flow: Vec<f64>,
-    /// L2 residual ‖original − (gradient + curl + harmonic)‖.
+    /// The potential of each node. Its mean is zero in each connected piece.
+    pub potentials: Vec<f64>,
+    /// The edge weights, in the same order as the flows.
+    pub weights: Vec<f64>,
+    /// How far the harmonic part is from having no divergence and no curl,
+    /// relative to the size of the flow. It is small or `decompose` fails.
     pub residual: f64,
 }
 
+/// The largest relative `residual` that is accepted.
+const ACCEPT: f64 = 1e-7;
+
 impl HodgeDecomposition {
-    /// Perform Hodge decomposition of an edge flow.
-    ///
-    /// 1. **Gradient**: project onto im(B) via least-squares solve of BᵀB f = Bᵀ ω
-    /// 2. **Curl**: detect cyclic components from triangle constraints
-    /// 3. **Harmonic**: remainder = original − gradient − curl
     pub fn decompose(flow: &EdgeFlow) -> Result<Self, HodgeError> {
-        let m = flow.graph.edges.len();
-        let n = flow.graph.n;
-        let b = flow.graph.incidence_matrix();
-        let lap = flow.graph.laplacian();
+        flow.check()?;
+        let graph = &flow.graph;
+        let n = graph.n;
+        let edges: Vec<(usize, usize)> = graph.edges.iter().map(|&(i, j, _)| (i, j)).collect();
+        let weights: Vec<f64> = graph.edges.iter().map(|&(_, _, w)| w).collect();
+        let m = edges.len();
+        let triangles = graph.triangle_edges()?;
 
-        // Step 1: Solve L f = Bᵀ ω for node potentials f
-        let btw: Vec<f64> = (0..n)
-            .map(|j| {
-                b.iter()
-                    .zip(flow.values.iter())
-                    .map(|(row, &w)| row[j] * w)
-                    .sum()
-            })
-            .collect();
+        // Work with a flow of size one, so that squares cannot overflow.
+        let scale = max_abs(&flow.values);
+        let f: Vec<f64> = if scale > 0.0 {
+            flow.values.iter().map(|x| x / scale).collect()
+        } else {
+            vec![0.0; m]
+        };
 
-        // Regularize: L + εI to handle disconnected components
-        let potentials = solve_linear(&lap, &btw, 1e-10);
+        // Gradient: (d0' W d0) p = d0' W f.
+        let grad = |p: &[f64]| -> Vec<f64> { edges.iter().map(|&(i, j)| p[j] - p[i]).collect() };
+        let div = |x: &[f64]| -> Vec<f64> {
+            let mut out = vec![0.0; n];
+            for (k, &(i, j)) in edges.iter().enumerate() {
+                out[i] -= weights[k] * x[k];
+                out[j] += weights[k] * x[k];
+            }
+            out
+        };
+        let mut degree = vec![0.0; n];
+        for (k, &(i, j)) in edges.iter().enumerate() {
+            degree[i] += weights[k];
+            degree[j] += weights[k];
+        }
+        let mut potentials = conjugate_gradient(|p| div(&grad(p)), &div(&f), &degree);
+        center(&mut potentials, &edges);
+        let gradient = grad(&potentials);
 
-        // Gradient flow = B f
-        let gradient_flow: Vec<f64> = b
+        // Curl: (d1 W^-1 d1') z = d1 f, then curl = W^-1 d1' z.
+        let around = |x: &[f64]| -> Vec<f64> {
+            triangles
+                .iter()
+                .map(|&[ij, jk, ik]| x[ij] + x[jk] - x[ik])
+                .collect()
+        };
+        let back = |z: &[f64]| -> Vec<f64> {
+            let mut out = vec![0.0; m];
+            for (t, &[ij, jk, ik]) in triangles.iter().enumerate() {
+                out[ij] += z[t];
+                out[jk] += z[t];
+                out[ik] -= z[t];
+            }
+            out.iter().zip(&weights).map(|(x, w)| x / w).collect()
+        };
+        let diagonal: Vec<f64> = triangles
             .iter()
-            .map(|row| {
-                row.iter()
-                    .zip(potentials.iter())
-                    .map(|(bij, fi)| bij * fi)
-                    .sum()
-            })
+            .map(|t| t.iter().map(|&k| 1.0 / weights[k]).sum())
             .collect();
+        let z = conjugate_gradient(|z| around(&back(z)), &around(&f), &diagonal);
+        let curl = back(&z);
 
-        // Step 2: Curl component from triangle constraints
-        let triangles = flow.graph.triangles();
-        let num_triangles = triangles.len();
-        let mut curl: Vec<f64> = vec![0.0; m];
+        let harmonic: Vec<f64> = (0..m).map(|k| f[k] - gradient[k] - curl[k]).collect();
 
-        if num_triangles > 0 {
-            // Build curl matrix C (num_triangles × m): each triangle sums oriented edge flows
-            let mut c_mat: Vec<Vec<f64>> = vec![vec![0.0; m]; num_triangles];
-            for (t, (_i, _j, _k, eij, ejk, eik)) in triangles.iter().enumerate() {
-                if let Some(idx) = eij {
-                    c_mat[t][*idx] += 1.0;
-                }
-                if let Some(idx) = ejk {
-                    c_mat[t][*idx] += 1.0;
-                }
-                if let Some(idx) = eik {
-                    c_mat[t][*idx] -= 1.0;
-                }
-            }
-
-            // Cᵀω
-            let ct_omega: Vec<f64> = (0..num_triangles)
-                .map(|t| {
-                    c_mat[t]
-                        .iter()
-                        .zip(flow.values.iter())
-                        .map(|(c, w)| c * w)
-                        .sum()
-                })
-                .collect();
-
-            // CᵀC
-            let mut ctc: Vec<Vec<f64>> = vec![vec![0.0; num_triangles]; num_triangles];
-            for i in 0..num_triangles {
-                for j in 0..num_triangles {
-                    ctc[i][j] = (0..m).map(|k| c_mat[i][k] * c_mat[j][k]).sum();
-                }
-            }
-
-            let curl_coeffs = solve_linear(&ctc, &ct_omega, 1e-10);
-
-            // curl_flow = Cᵀ curl_coeffs
-            for k in 0..m {
-                curl[k] = (0..num_triangles)
-                    .map(|t| c_mat[t][k] * curl_coeffs[t])
-                    .sum();
-            }
+        let divergence = div(&harmonic)
+            .iter()
+            .zip(&degree)
+            .filter(|(_, &d)| d > 0.0)
+            .map(|(x, d)| (x / d).abs())
+            .fold(0.0, f64::max);
+        let residual = divergence.max(max_abs(&around(&harmonic)));
+        if residual.is_nan() || residual > ACCEPT {
+            return Err(HodgeError::NotConverged);
         }
 
-        // Step 3: Harmonic = remainder
-        let harmonic_flow: Vec<f64> = flow
-            .values
-            .iter()
-            .zip(gradient_flow.iter().zip(curl.iter()))
-            .map(|(&orig, (&g, &c))| orig - g - c)
-            .collect();
-
-        let residual = flow
-            .values
-            .iter()
-            .zip(
-                gradient_flow
-                    .iter()
-                    .zip(curl.iter().zip(harmonic_flow.iter())),
-            )
-            .map(|(&orig, (&g, (&c, &h)))| {
-                let d = orig - g - c - h;
-                d * d
-            })
-            .sum::<f64>()
-            .sqrt();
-
-        Ok(Self {
-            gradient_flow,
-            curl_flow: curl,
-            harmonic_flow,
+        let unscale = |v: Vec<f64>| -> Vec<f64> { v.into_iter().map(|x| x * scale).collect() };
+        let out = Self {
+            gradient_flow: unscale(gradient),
+            curl_flow: unscale(curl),
+            harmonic_flow: unscale(harmonic),
+            potentials: unscale(potentials),
+            weights,
             residual,
-        })
+        };
+        let parts = [
+            &out.gradient_flow,
+            &out.curl_flow,
+            &out.harmonic_flow,
+            &out.potentials,
+        ];
+        if parts.iter().any(|p| p.iter().any(|x| !x.is_finite())) {
+            return Err(HodgeError::NotFinite);
+        }
+        Ok(out)
     }
 
-    /// Energy fractions: (gradient_frac, curl_frac, harmonic_frac).
+    /// The share of the flow's weighted squared size in the gradient, curl and
+    /// harmonic parts. All three are zero for a zero flow.
     pub fn energy_fractions(&self) -> (f64, f64, f64) {
-        let g2: f64 = self.gradient_flow.iter().map(|x| x * x).sum();
-        let c2: f64 = self.curl_flow.iter().map(|x| x * x).sum();
-        let h2: f64 = self.harmonic_flow.iter().map(|x| x * x).sum();
-        let total = g2 + c2 + h2;
-        if total < 1e-30 {
-            (0.0, 0.0, 0.0)
-        } else {
-            (g2 / total, c2 / total, h2 / total)
+        let parts = [&self.gradient_flow, &self.curl_flow, &self.harmonic_flow];
+        let scale = parts.iter().map(|p| max_abs(p)).fold(0.0, f64::max);
+        let top = max_abs(&self.weights);
+        if scale == 0.0 || top == 0.0 {
+            return (0.0, 0.0, 0.0);
         }
+        let [g, c, h] = parts.map(|p| {
+            p.iter()
+                .zip(&self.weights)
+                .map(|(x, w)| w / top * (x / scale) * (x / scale))
+                .sum::<f64>()
+        });
+        let total = g + c + h;
+        (g / total, c / total, h / total)
     }
 }
 
-/// Solve (A + εI) x = b via Gaussian elimination with partial pivoting.
-pub(crate) fn solve_linear(a: &[Vec<f64>], b: &[f64], eps: f64) -> Vec<f64> {
+pub(crate) fn max_abs(v: &[f64]) -> f64 {
+    v.iter().fold(0.0, |a, x| a.max(x.abs()))
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// Solves `A x = b` for a symmetric positive semi-definite `A` with `b` in its
+/// range, preconditioned by the diagonal of `A`. The caller checks the result.
+fn conjugate_gradient(a: impl Fn(&[f64]) -> Vec<f64>, b: &[f64], diagonal: &[f64]) -> Vec<f64> {
     let n = b.len();
-    if n == 0 {
-        return vec![];
-    }
-
-    // Augmented matrix [A+εI | b]
-    let mut aug: Vec<Vec<f64>> = (0..n)
-        .map(|i| {
-            let mut row = vec![0.0; n + 1];
-            for j in 0..n {
-                row[j] = if j < a[i].len() { a[i][j] } else { 0.0 };
-            }
-            row[i] += eps;
-            row[n] = if i < b.len() { b[i] } else { 0.0 };
-            row
-        })
-        .collect();
-
-    // Forward elimination with partial pivoting
-    #[allow(clippy::needless_range_loop)]
-    for col in 0..n {
-        let mut max_row = col;
-        let mut max_val = aug[col][col].abs();
-        for row in (col + 1)..n {
-            if aug[row][col].abs() > max_val {
-                max_val = aug[row][col].abs();
-                max_row = row;
-            }
-        }
-        aug.swap(col, max_row);
-
-        if aug[col][col].abs() < 1e-15 {
-            continue;
-        }
-
-        for row in (col + 1)..n {
-            let factor = aug[row][col] / aug[col][col];
-            for j in col..=n {
-                aug[row][j] -= factor * aug[col][j];
-            }
-        }
-    }
-
-    // Back substitution
+    let precondition = |r: &[f64]| -> Vec<f64> {
+        r.iter()
+            .zip(diagonal)
+            .map(|(r, &d)| if d > 0.0 { r / d } else { 0.0 })
+            .collect()
+    };
     let mut x = vec![0.0; n];
-    for i in (0..n).rev() {
-        if aug[i][i].abs() < 1e-15 {
-            x[i] = 0.0;
-            continue;
+    let mut r = b.to_vec();
+    let mut p = precondition(&r);
+    let mut rz = dot(&r, &p);
+    let goal = rz * 1e-26;
+    for _ in 0..(4 * n + 100).min(20_000) {
+        if rz <= goal {
+            break;
         }
-        let mut sum = aug[i][n];
-        for j in (i + 1)..n {
-            sum -= aug[i][j] * x[j];
+        let ap = a(&p);
+        let pap = dot(&p, &ap);
+        if pap.is_nan() || pap <= 0.0 {
+            break;
         }
-        x[i] = sum / aug[i][i];
+        let alpha = rz / pap;
+        for i in 0..n {
+            x[i] += alpha * p[i];
+            r[i] -= alpha * ap[i];
+        }
+        let z = precondition(&r);
+        let next = dot(&r, &z);
+        for i in 0..n {
+            p[i] = z[i] + next / rz * p[i];
+        }
+        rz = next;
     }
     x
+}
+
+/// The connected piece of each node, named by its smallest node.
+pub(crate) fn pieces(n: usize, edges: &[(usize, usize)]) -> Vec<usize> {
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut parent: Vec<usize> = (0..n).collect();
+    for &(i, j) in edges {
+        let (a, b) = (find(&mut parent, i), find(&mut parent, j));
+        parent[a.max(b)] = a.min(b);
+    }
+    (0..n).map(|i| find(&mut parent, i)).collect()
+}
+
+fn center(p: &mut [f64], edges: &[(usize, usize)]) {
+    let piece = pieces(p.len(), edges);
+    let mut sum = vec![(0.0, 0usize); p.len()];
+    for (i, &x) in p.iter().enumerate() {
+        sum[piece[i]].0 += x;
+        sum[piece[i]].1 += 1;
+    }
+    for (i, x) in p.iter_mut().enumerate() {
+        *x -= sum[piece[i]].0 / sum[piece[i]].1 as f64;
+    }
 }

@@ -4,6 +4,9 @@ use crate::flow::EdgeFlow;
 use serde::{Deserialize, Serialize};
 
 /// Predicts which disagreements can reach consensus.
+/// Labels each edge by which part of its flow is larger: the gradient
+/// ("resolvable") or the harmonic part ("irreconcilable"). Curl is not looked
+/// at. It describes the flow as it is; it does not predict what people will do.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConsensusPredictor {
     pub decomposition: HodgeDecomposition,
@@ -19,30 +22,19 @@ impl ConsensusPredictor {
         let decomp = HodgeDecomposition::decompose(flow)?;
         let m = flow.values.len();
 
-        let (g2, c2, h2) = (
-            decomp.gradient_flow.iter().map(|x| x * x).sum::<f64>(),
-            decomp.curl_flow.iter().map(|x| x * x).sum::<f64>(),
-            decomp.harmonic_flow.iter().map(|x| x * x).sum::<f64>(),
-        );
-
-        let total = g2 + c2 + h2;
-
-        let (resolvable_edges, irreconcilable_edges) = if total < 1e-30 {
-            (vec![], vec![])
-        } else {
-            let mut resolvable = Vec::new();
-            let mut irreconcilable = Vec::new();
-            for k in 0..m {
-                let gk = decomp.gradient_flow[k] * decomp.gradient_flow[k];
-                let hk = decomp.harmonic_flow[k] * decomp.harmonic_flow[k];
-                if gk > hk {
-                    resolvable.push(k);
-                } else if hk > gk {
-                    irreconcilable.push(k);
-                }
+        // Parts this small are solver noise, not a disagreement.
+        let noise = 1e-9 * crate::decomposition::max_abs(&flow.values);
+        let mut resolvable_edges = Vec::new();
+        let mut irreconcilable_edges = Vec::new();
+        for k in 0..m {
+            let g = decomp.gradient_flow[k].abs();
+            let h = decomp.harmonic_flow[k].abs();
+            if g > h + noise {
+                resolvable_edges.push(k);
+            } else if h > g + noise {
+                irreconcilable_edges.push(k);
             }
-            (resolvable, irreconcilable)
-        };
+        }
 
         Ok(Self {
             decomposition: decomp,
