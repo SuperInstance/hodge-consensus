@@ -70,7 +70,11 @@ impl RankAggregation {
         for &(i, j, s) in comparisons {
             let (a, b_idx) = if i <= j { (i, j) } else { (j, i) };
             let diff = scores[b_idx] - scores[a];
-            let agree = if i <= j { diff * s >= 0.0 } else { -diff * s >= 0.0 };
+            let agree = if i <= j {
+                diff * s >= 0.0
+            } else {
+                -diff * s >= 0.0
+            };
             if agree {
                 concordant += 1;
             }

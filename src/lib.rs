@@ -134,8 +134,7 @@ mod tests {
         g.add_edge(0, 1, 1.0).unwrap();
         g.add_edge(1, 2, 1.0).unwrap();
         g.add_edge(0, 2, 1.0).unwrap();
-        let flow =
-            EdgeFlow::from_comparisons(g, &[(0, 1, 1.0), (1, 2, 2.0), (0, 2, 3.0)]).unwrap();
+        let flow = EdgeFlow::from_comparisons(g, &[(0, 1, 1.0), (1, 2, 2.0), (0, 2, 3.0)]).unwrap();
         assert_eq!(flow.values.len(), 3);
     }
 
@@ -260,12 +259,8 @@ mod tests {
         let g = make_complete_graph(3);
         let labels: Vec<String> = ["A", "B", "C"].iter().map(|s| s.to_string()).collect();
         // B > A by 1, C > B by 1, C > A by 2 — consistent ranking A < B < C
-        let rank = RankAggregation::rank(
-            g,
-            &[(0, 1, 1.0), (1, 2, 1.0), (0, 2, 2.0)],
-            &labels,
-        )
-        .unwrap();
+        let rank =
+            RankAggregation::rank(g, &[(0, 1, 1.0), (1, 2, 1.0), (0, 2, 2.0)], &labels).unwrap();
         assert_eq!(rank.nodes.len(), 3);
         assert!(rank.kendall_tau > 0.9, "should have high agreement");
     }
@@ -273,10 +268,7 @@ mod tests {
     #[test]
     fn test_ranking_order_correct() {
         let g = make_complete_graph(4);
-        let labels: Vec<String> = ["D", "C", "B", "A"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let labels: Vec<String> = ["D", "C", "B", "A"].iter().map(|s| s.to_string()).collect();
         // Consistent: A(3) > B(2) > C(1) > D(0)
         let rank = RankAggregation::rank(
             g,
@@ -308,12 +300,8 @@ mod tests {
     fn test_ranking_kendall_tau_perfect() {
         let g = make_complete_graph(3);
         let labels: Vec<String> = ["X", "Y", "Z"].iter().map(|s| s.to_string()).collect();
-        let rank = RankAggregation::rank(
-            g,
-            &[(0, 1, 1.0), (1, 2, 1.0), (0, 2, 2.0)],
-            &labels,
-        )
-        .unwrap();
+        let rank =
+            RankAggregation::rank(g, &[(0, 1, 1.0), (1, 2, 1.0), (0, 2, 2.0)], &labels).unwrap();
         assert!((rank.kendall_tau - 1.0).abs() < 1e-10);
     }
 
@@ -321,12 +309,8 @@ mod tests {
     fn test_ranking_method_returns_labels() {
         let g = make_complete_graph(3);
         let labels: Vec<String> = ["A", "B", "C"].iter().map(|s| s.to_string()).collect();
-        let rank = RankAggregation::rank(
-            g,
-            &[(0, 1, 1.0), (1, 2, 1.0), (0, 2, 2.0)],
-            &labels,
-        )
-        .unwrap();
+        let rank =
+            RankAggregation::rank(g, &[(0, 1, 1.0), (1, 2, 1.0), (0, 2, 2.0)], &labels).unwrap();
         let ranking = rank.ranking();
         assert_eq!(ranking.len(), 3);
     }
@@ -342,9 +326,8 @@ mod tests {
 
         // Reconstruction should be exact
         for k in 0..6 {
-            let reconstructed = decomp.gradient_flow[k]
-                + decomp.curl_flow[k]
-                + decomp.harmonic_flow[k];
+            let reconstructed =
+                decomp.gradient_flow[k] + decomp.curl_flow[k] + decomp.harmonic_flow[k];
             assert!(
                 (flow.values[k] - reconstructed).abs() < 1e-8,
                 "edge {}: original={}, reconstructed={}",

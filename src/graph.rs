@@ -83,7 +83,16 @@ impl WeightedGraph {
     /// Find all oriented triangles (i,j,k) with i<j<k that form 3-cliques.
     /// Returns list of (i, j, k, edge_ij_idx, edge_jk_idx, edge_ik_idx) or None for missing edges.
     #[allow(clippy::type_complexity)]
-    pub fn triangles(&self) -> Vec<(usize, usize, usize, Option<usize>, Option<usize>, Option<usize>)> {
+    pub fn triangles(
+        &self,
+    ) -> Vec<(
+        usize,
+        usize,
+        usize,
+        Option<usize>,
+        Option<usize>,
+        Option<usize>,
+    )> {
         let mut tris = Vec::new();
         for i in 0..self.n {
             for j in (i + 1)..self.n {

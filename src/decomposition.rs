@@ -111,7 +111,11 @@ impl HodgeDecomposition {
         let residual = flow
             .values
             .iter()
-            .zip(gradient_flow.iter().zip(curl.iter().zip(harmonic_flow.iter())))
+            .zip(
+                gradient_flow
+                    .iter()
+                    .zip(curl.iter().zip(harmonic_flow.iter())),
+            )
             .map(|(&orig, (&g, (&c, &h)))| {
                 let d = orig - g - c - h;
                 d * d
