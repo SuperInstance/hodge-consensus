@@ -7,6 +7,10 @@ license = "MIT"
 repository = "https://github.com/SuperInstance/hodge-consensus"
 keywords = ["hodge", "consensus", "decomposition", "disagreement", "ranking"]
 
+homepage = "https://github.com/SuperInstance/hodge-consensus"
+documentation = "https://docs.rs/hodge-consensus"
+readme = "README.md"
+categories = ["mathematics", "algorithms"]
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 
