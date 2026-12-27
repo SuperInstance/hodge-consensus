@@ -1,6 +1,6 @@
 [package]
 name = "hodge-consensus"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Hodge decomposition for agent disagreement resolution — predict which disputes resolve"
 license = "MIT"

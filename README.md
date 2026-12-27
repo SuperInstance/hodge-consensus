@@ -74,6 +74,19 @@ The discrete version on graphs — which this library implements — is sometime
 - Optimization (least-squares ranking)
 - Social choice (consensus formation)
 
+## Installation
+
+```toml
+[dependencies]
+hodge-consensus = "0.2"
+```
+
+## Links
+
+- API docs: https://docs.rs/hodge-consensus
+- crates.io: https://crates.io/crates/hodge-consensus
+- Sibling crate: [hodge-belief-rs](https://crates.io/crates/hodge-belief-rs)
+
 ## License
 
 MIT
