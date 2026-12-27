@@ -2,207 +2,67 @@
 
 **Hodge decomposition of multi-agent consensus.**
 
-Every disagreement decomposes into three orthogonal components. The Hodge theorem tells you which arguments can be won.
+Every disagreement decomposes into three orthogonal components: the part one ranking explains, the part that goes round in triangles, and the part that goes round longer loops.
 
 ```
 opinion flow = gradient + curl + harmonic
 ```
 
-| Component | Meaning | Resolves? |
-|-----------|---------|-----------|
-| **Gradient** | Globally consistent — derivable from a single ranking | Already resolved |
-| **Curl** | Cyclic disagreement — agents loop but converge | Yes |
-| **Harmonic** | Topological obstruction — disconnected groups | No |
+| Component | Meaning |
+|-----------|---------|
+| **Gradient** | Globally consistent: differences of one score per node |
+| **Curl** | Cyclic disagreement around triangles (A over B over C over A) |
+| **Harmonic** | Cyclic disagreement around longer loops with no triangles to fill them |
 
-## The Idea
+This is HodgeRank (Jiang, Lim, Yao and Ye, 2011). The crate describes a set of comparisons. It does not predict whether people will come to agree.
 
-Take any group of agents with pairwise opinions. The Hodge decomposition theorem from differential geometry, applied to the discrete setting of graphs, says that their disagreement structure splits cleanly into three pieces:
+## Install
 
-1. **Gradient (exact) flows** — disagreements that are globally consistent. If Alice > Bob > Carol in pairwise agreement, that's a gradient flow. There exists a single scalar "agreeability" potential that explains all of it.
-
-2. **Curl (co-exact) flows** — cyclic disagreements. Alice disagrees with Bob, Bob with Carol, Carol with Alice. These form loops. They cancel out over time through iterative consensus protocols.
-
-3. **Harmonic flows** — disagreements that persist because of topology. Two disconnected groups that never interact. These are the irreconcilable differences. The first Betti number b₁ tells you how many independent persistent disagreements exist.
-
-This is the same mathematics that tells you why some fluid flows have irrotational components, why some vector fields are conservative, and why some differential forms are closed but not exact. Applied to consensus.
+```bash
+cargo add hodge-consensus
+```
 
 ## Quick Start
 
 ```rust
-use hodge_consensus::{OpinionGraph, HodgeComponents};
+use hodge_consensus::{
+    ConsensusPredictor, EdgeFlow, HodgeDecomposition, HodgeError, RankAggregation, WeightedGraph,
+};
 
-// Build a graph of agent opinions
-let mut g = OpinionGraph::new();
-g.add_symmetric_edge("alice", "bob", 0.9);
-g.add_symmetric_edge("bob", "carol", 0.7);
-g.add_symmetric_edge("carol", "dave", 0.4);
-g.add_symmetric_edge("dave", "alice", 0.2);
+fn main() -> Result<(), HodgeError> {
+    // Edge weights say how much each comparison is trusted.
+    let mut g = WeightedGraph::new(3);
+    g.add_edge(0, 1, 1.0)?;
+    g.add_edge(1, 2, 1.0)?;
+    g.add_edge(0, 2, 1.0)?;
 
-// Decompose
-let decomp = HodgeComponents::decompose(&g);
-let norms = decomp.norms();
+    // (i, j, s): "j beats i by s".
+    let comparisons = [(0, 1, 1.0), (1, 2, 1.0), (0, 2, 2.0)];
+    let flow = EdgeFlow::from_comparisons(g.clone(), &comparisons)?;
+    let parts = HodgeDecomposition::decompose(&flow)?;
+    println!("gradient {:?}", parts.gradient_flow);
+    println!("shares {:?}", parts.energy_fractions());
 
-println!("Gradient energy:  {:.3}", norms.gradient_norm);
-println!("Curl energy:       {:.3}", norms.curl_norm);
-println!("Harmonic energy:   {:.3}", norms.harmonic_norm);
+    let labels: Vec<String> = ["ann", "bob", "cat"].map(String::from).to_vec();
+    let ranked = RankAggregation::rank(g, &comparisons, &labels)?;
+    println!("{:?}, agreement {}", ranked.ranking(), ranked.agreement);
 
-// Predict which disputes will resolve
-use hodge_consensus::prediction;
-let report = prediction::predict_all(&decomp);
-for p in &report.predictions {
-    println!("{:?} → will_resolve={}, dominant={}",
-        p.will_resolve, p.dominant_component);
+    let labelled = ConsensusPredictor::new(&flow)?;
+    println!("mostly gradient: {:?}", labelled.resolvable_edges);
+    Ok(())
 }
 ```
 
-## Modules
+## What to know
 
-### `graph` — Opinion Graphs
-
-```rust
-let mut g = OpinionGraph::new();
-g.add_edge("alice", "bob", 0.8);        // alice → bob, weight 0.8
-g.add_symmetric_edge("bob", "carol", 0.6); // bidirectional
-
-let lap = g.laplacian();    // L = D - A
-let adj = g.adjacency();    // weighted adjacency matrix
-let inc = g.incidence();    // edge-node incidence matrix
-```
-
-Constructors: `OpinionGraph::complete(n, w)`, `OpinionGraph::ring(n, w)`.
-
-### `decomposition` — Hodge Decomposition
-
-```rust
-let decomp = HodgeComponents::decompose(&graph);
-
-// The three components (one entry per edge)
-decomp.gradient;   // exact flows
-decomp.curl;       // cyclic disagreements
-decomp.harmonic;   // topological obstructions
-
-// Energy analysis
-let frac = decomp.energy_fractions();
-assert!((frac.gradient + frac.curl + frac.harmonic - 1.0).abs() < 0.05);
-
-// Verify orthogonality
-let ortho = decomp.verify_orthogonality();
-assert!(ortho.is_orthogonal);
-
-// Reconstruct: gradient + curl + harmonic ≡ total
-let reconstructed = decomp.reconstruct();
-```
-
-### `harmonic` — Topological Analysis
-
-```rust
-use hodge_consensus::HarmonicAnalysis;
-
-let ha = HarmonicAnalysis::from_decomposition(&graph, &decomp);
-println!("Connected components: {}", ha.n_components);
-println!("H¹ dimension:          {}", ha.h1_dimension);
-println!("Harmonic energy:       {:.3}", ha.energy_fraction);
-
-// Find isolated agents (splinter groups)
-let loners = ha.isolated_agents();
-```
-
-### `consensus` — Consensus Protocol
-
-```rust
-use hodge_consensus::consensus;
-
-let state = consensus::run_consensus(&graph, &decomp);
-println!("Consensus value: {:.3}", state.consensus_value);
-println!("Iterations:      {}", state.iterations);
-println!("Converged:       {}", state.reached);
-
-// DeGroot weighted average
-let opinions = vec![1.0, 2.0, 3.0, 4.0];
-let consensus = consensus::degroot_consensus(&graph, &opinions);
-```
-
-### `ranking` — Agent Agreeability
-
-```rust
-use hodge_consensus::ranking;
-
-let report = ranking::rank_agents(&graph, &decomp);
-for r in &report.rankings {
-    println!("#{} {} — agreeability: {:.3}",
-        r.rank, r.agent, r.agreeability);
-}
-
-println!("Cooperators: {:?}", report.cooperators);
-println!("Contrarians: {:?}", report.contrarians);
-```
-
-### `prediction` — Dispute Resolution
-
-```rust
-use hodge_consensus::prediction;
-
-let report = prediction::predict_all(&decomp);
-println!("Resolvability: {:.1}%", report.resolvability * 100.0);
-println!("Resolvable:    {}", report.n_resolvable);
-println!("Persistent:    {}", report.n_persistent);
-
-// Single dispute check
-let will = prediction::will_resolve(&decomp, edge_index);
-```
-
-## How It Works
-
-### The Laplacian
-
-Given a directed weighted graph with adjacency matrix **A** and degree matrix **D**, the combinatorial Laplacian is **L = D − A**. This is the discrete analogue of the Laplace–Beltrami operator.
-
-### The Decomposition
-
-For an edge flow **f** (vector of pairwise opinions), the Hodge decomposition is:
-
-```
-f = grad(φ) + curl(ω) + h
-```
-
-where:
-- `φ` is a scalar potential on nodes (solved via conjugate gradient on Lφ = Bᵀf)
-- `ω` is a flow on 2-cells (solved by projecting onto cycle space)
-- `h` is harmonic: Lh = 0 and curl(h) = 0
-
-The three components are mutually orthogonal under the natural inner product.
-
-### The Prediction
-
-- **Gradient-dominant disputes** are already resolved — there's a consistent global ranking.
-- **Curl-dominant disputes** will resolve — the cyclic structure averages out through iterative updates.
-- **Harmonic-dominant disputes** will persist — the graph topology prevents resolution.
-
-## Installation
-
-```toml
-[dependencies]
-hodge-consensus = "0.1"
-```
-
-## API Surface
-
-| Type | Module | Description |
-|------|--------|-------------|
-| `OpinionGraph` | `graph` | Directed weighted graph of agent opinions |
-| `HodgeComponents` | `decomposition` | Gradient + curl + harmonic decomposition |
-| `ComponentNorms` | `decomposition` | L² norms of each component |
-| `EnergyFractions` | `decomposition` | Proportion of energy in each component |
-| `OrthogonalityReport` | `decomposition` | Verification that components are orthogonal |
-| `HarmonicAnalysis` | `harmonic` | Topological analysis of persistent disagreements |
-| `ConsensusState` | `consensus` | Result of running consensus protocol |
-| `ConsensusConfig` | `consensus` | Configuration for convergence parameters |
-| `AgentRanking` | `ranking` | Single agent's agreeability score |
-| `RankingReport` | `ranking` | Full ranking with cooperators/contrarians |
-| `DisputePrediction` | `prediction` | Per-edge resolution prediction |
-| `PredictionReport` | `prediction` | Full prediction report with resolvability |
-
-All public types implement `Serialize` and `Deserialize` via serde.
+- Each edge is stored smaller node first. A positive value means the larger node beats the smaller.
+- Several comparisons of one pair are averaged. Weights added to one edge are summed.
+- Parts are orthogonal in the weighted inner product `sum w * x * y`, and `energy_fractions` uses it.
+- `RankAggregation::rank` uses only the pairs that were compared. If they do not connect everyone, it returns `Underdetermined`.
+- `agreement` is the share of comparisons whose sign the final scores match. It is not Kendall's tau.
+- `ConsensusPredictor` lists the edges where the gradient part is larger than the harmonic part ("resolvable") and the reverse ("irreconcilable"). Curl is not considered.
+- Graphs are limited to `graph::MAX_NODES` (1000) nodes and `graph::MAX_TRIANGLES` triangles.
+- The solver is iterative. If weights are so uneven that it cannot reach a relative accuracy of 1e-7, you get `NotConverged`, not a number.
 
 ## Why "Hodge"?
 
@@ -216,4 +76,4 @@ The discrete version on graphs — which this library implements — is sometime
 
 ## License
 
-MIT OR Apache-2.0
+MIT

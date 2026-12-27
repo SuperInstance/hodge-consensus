@@ -1,143 +1,104 @@
-//! Agent ranking by agreeability.
-//!
-//! Each agent is scored by how much their opinion flow aligns with the gradient
-//! (globally consistent) component. Agents with high agreeability are
-//! cooperative; those with low agreeability are contrarians.
-
+use crate::decomposition::{max_abs, pieces, HodgeDecomposition};
+use crate::error::HodgeError;
+use crate::flow::EdgeFlow;
+use crate::graph::WeightedGraph;
 use serde::{Deserialize, Serialize};
 
-use crate::decomposition::HodgeComponents;
-use crate::graph::OpinionGraph;
-
-/// Ranking of a single agent.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentRanking {
-    /// Agent name.
-    pub agent: String,
-    /// Overall agreeability score (0..1 range, higher = more agreeable).
-    pub agreeability: f64,
-    /// Alignment with the gradient component (−1..1).
-    pub gradient_alignment: f64,
-    /// The agent's rank (1 = most agreeable).
-    pub rank: usize,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RankAggregation {
+    pub nodes: Vec<String>,
+    /// From 0 (last) to 1 (first). All 0.5 when nothing separates the nodes.
+    pub scores: Vec<f64>,
+    /// The share of the given comparisons whose sign matches the difference of
+    /// the two scores. A comparison of 0 matches equal scores. This is not
+    /// Kendall's tau.
+    pub agreement: f64,
 }
 
-/// Complete ranking of all agents.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RankingReport {
-    /// Agents ranked by agreeability (best first).
-    pub rankings: Vec<AgentRanking>,
-    /// Contrarians (bottom quartile by agreeability).
-    pub contrarians: Vec<String>,
-    /// Cooperators (top quartile by agreeability).
-    pub cooperators: Vec<String>,
-}
-
-/// Rank all agents by agreeability.
-pub fn rank_agents(graph: &OpinionGraph, decomp: &HodgeComponents) -> RankingReport {
-    let idx = graph.index_map();
-    let n = graph.n();
-
-    let mut rankings: Vec<AgentRanking> = Vec::new();
-
-    for (name, &i) in &idx {
-        // Collect outgoing edge indices for this agent
-        let mut total_flow = 0.0f64;
-        let mut grad_flow = 0.0f64;
-        let mut total_sq = 0.0f64;
-        let mut grad_sq = 0.0f64;
-
-        for (k, (src, _, _)) in graph.edges.iter().enumerate() {
-            if src == name {
-                total_flow += decomp.total[k];
-                grad_flow += decomp.gradient[k];
-                total_sq += decomp.total[k] * decomp.total[k];
-                grad_sq += decomp.gradient[k] * decomp.gradient[k];
+impl RankAggregation {
+    /// Ranks the nodes from comparisons `(i, j, s)`: "`j` beats `i` by `s`".
+    ///
+    /// Only edges that were compared take part, each with its weight and the
+    /// mean of its comparisons. It is an error if those edges do not connect
+    /// all the nodes, because unconnected scores cannot be compared.
+    pub fn rank(
+        graph: WeightedGraph,
+        comparisons: &[(usize, usize, f64)],
+        labels: &[String],
+    ) -> Result<Self, HodgeError> {
+        if labels.len() != graph.n {
+            return Err(HodgeError::LabelCountMismatch {
+                label_count: labels.len(),
+                node_count: graph.n,
+            });
+        }
+        let all = EdgeFlow::from_comparisons(graph, comparisons)?;
+        let mut compared = WeightedGraph::new(all.graph.n);
+        let mut values = Vec::new();
+        for (&(i, j, w), &value) in all.graph.edges.iter().zip(&all.values) {
+            let seen = comparisons
+                .iter()
+                .any(|&(a, b, _)| (a, b) == (i, j) || (b, a) == (i, j));
+            if seen {
+                compared.add_edge(i, j, w)?;
+                values.push(value);
             }
         }
+        let n = compared.n;
+        let edges: Vec<_> = compared.edges.iter().map(|&(i, j, _)| (i, j)).collect();
+        if n == 0 || pieces(n, &edges).iter().any(|&p| p != 0) {
+            return Err(HodgeError::Underdetermined);
+        }
+        let decomp = HodgeDecomposition::decompose(&EdgeFlow::new(compared, values)?)?;
+        let p = &decomp.potentials;
 
-        let grad_norm = grad_sq.sqrt();
-        let total_norm = total_sq.sqrt();
-
-        let alignment = if total_norm > 1e-12 && grad_norm > 1e-12 {
-            // Cosine similarity between agent's flow and gradient
-            let dot: f64 = graph
-                .edges
-                .iter()
-                .enumerate()
-                .filter(|(_, (s, _, _))| s == name)
-                .map(|(k, _)| decomp.total[k] * decomp.gradient[k])
-                .sum();
-            dot / (total_norm * grad_norm)
-        } else if total_norm < 1e-12 {
-            1.0 // No flow = trivially agreeable
+        let min = p.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = p.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        // Differences this small are solver noise.
+        let noise = 1e-9 * comparisons.iter().fold(0.0, |a: f64, c| a.max(c.2.abs()));
+        let scores: Vec<f64> = if max - min > noise {
+            p.iter().map(|s| (s - min) / (max - min)).collect()
         } else {
-            0.0
+            vec![0.5; n]
         };
 
-        let agreeability = (alignment + 1.0) / 2.0; // Map from [-1,1] to [0,1]
+        let matching = comparisons
+            .iter()
+            .filter(|&&(i, j, s)| {
+                let diff = p[j] - p[i];
+                let sign = if diff.abs() <= noise {
+                    0.0
+                } else {
+                    diff.signum()
+                };
+                sign == if s == 0.0 { 0.0 } else { s.signum() }
+            })
+            .count();
+        let agreement = if comparisons.is_empty() {
+            1.0 // one node: nothing can disagree
+        } else {
+            matching as f64 / comparisons.len() as f64
+        };
+        debug_assert!(max_abs(&scores) <= 1.0);
 
-        rankings.push(AgentRanking {
-            agent: name.clone(),
-            agreeability,
-            gradient_alignment: alignment,
-            rank: 0,
-        });
+        Ok(Self {
+            nodes: labels.to_vec(),
+            scores,
+            agreement,
+        })
     }
 
-    // Sort by agreeability descending
-    rankings.sort_by(|a, b| b.agreeability.partial_cmp(&a.agreeability).unwrap());
-
-    // Assign ranks
-    for (i, r) in rankings.iter_mut().enumerate() {
-        r.rank = i + 1;
+    /// Node indices, best first. Equal scores keep their order.
+    pub fn sorted_indices(&self) -> Vec<usize> {
+        let mut idx: Vec<usize> = (0..self.scores.len()).collect();
+        idx.sort_by(|&a, &b| self.scores[b].total_cmp(&self.scores[a]));
+        idx
     }
 
-    let quartile = (n as f64 / 4.0).ceil() as usize;
-
-    let cooperators: Vec<String> = rankings.iter().take(quartile).map(|r| r.agent.clone()).collect();
-    let contrarians: Vec<String> = rankings.iter().rev().take(quartile).map(|r| r.agent.clone()).collect();
-
-    RankingReport {
-        rankings,
-        contrarians,
-        cooperators,
+    pub fn ranking(&self) -> Vec<&str> {
+        self.sorted_indices()
+            .iter()
+            .filter_map(|&i| self.nodes.get(i).map(String::as_str))
+            .collect()
     }
-}
-
-/// Compute a single agent's agreeability.
-pub fn agent_agreeability(
-    graph: &OpinionGraph,
-    decomp: &HodgeComponents,
-    agent: &str,
-) -> f64 {
-    let idx = graph.index_map();
-    if !idx.contains_key(agent) {
-        return 0.0;
-    }
-
-    let mut total_sq = 0.0f64;
-    let mut dot = 0.0f64;
-    let mut grad_sq = 0.0f64;
-
-    for (k, (src, _, _)) in graph.edges.iter().enumerate() {
-        if src == agent {
-            total_sq += decomp.total[k] * decomp.total[k];
-            grad_sq += decomp.gradient[k] * decomp.gradient[k];
-            dot += decomp.total[k] * decomp.gradient[k];
-        }
-    }
-
-    let tn = total_sq.sqrt();
-    let gn = grad_sq.sqrt();
-
-    if tn < 1e-12 {
-        return 1.0;
-    }
-    if gn < 1e-12 {
-        return 0.5;
-    }
-
-    let alignment = dot / (tn * gn);
-    (alignment + 1.0) / 2.0
 }
